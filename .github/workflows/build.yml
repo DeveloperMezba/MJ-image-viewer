@@ -10,8 +10,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install -r requirements.txt
-      - run: pyinstaller --noconfirm --onefile --windowed --name MJViewer mj_viewer_app.py
+      - name: Install packages
+        run: pip install PyQt6 Pillow cryptography pyinstaller
+      - name: Build exe
+        shell: pwsh
+        run: |
+          $script = Get-ChildItem -Recurse -Filter mj_viewer_app.py | Select-Object -First 1
+          if (-not $script) { throw "mj_viewer_app.py not found in the repository" }
+          pyinstaller --noconfirm --onefile --windowed --name MJViewer $script.FullName
       - uses: actions/upload-artifact@v4
         with:
           name: MJViewer-windows
