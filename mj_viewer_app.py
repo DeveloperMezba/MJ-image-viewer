@@ -1,669 +1,1916 @@
 import sys
 import os
-import struct
-import json
-import time
+import gc
+import ctypes
 import io
+import re
+import math
+import hmac
+import struct
 import zlib
-import urllib.request
-from PIL import Image
-
-from PyQt6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QLabel, QFileDialog, QMessageBox, QFrame,
-    QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QMenu, QDialog,
-    QComboBox, QListWidget, QGroupBox
+import hashlib
+import secrets
+import tempfile
+import threading
+import warnings
+from pathlib import Path
+from PIL import Image, ImageEnhance, ImageOps, ImageFile, UnidentifiedImageError
+from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSettings, QRectF, QPointF
+from PyQt6.QtGui import (
+    QImage, QPixmap, QPainter, QPainterPath, QPen, QBrush, QColor, QFont, QPolygonF,
+    QAction, QKeySequence, QIcon
 )
-from PyQt6.QtGui import QPixmap, QImage, QKeySequence, QShortcut, QAction, QPainter
-from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QVBoxLayout, QHBoxLayout, QPushButton,
+    QLabel, QFileDialog, QMessageBox, QGraphicsView, QGraphicsScene,
+    QGraphicsPixmapItem, QDialog, QComboBox, QSlider, QInputDialog, QLineEdit,
+    QCheckBox, QDialogButtonBox, QListWidget, QProgressBar, QToolButton
+)
 
-# Metadata & GitHub Auto-Update Configuration
-CURRENT_VERSION = "v1.0.6"
-DEVELOPER_NAME = "Mezba"
-GITHUB_REPO_URL = "https://api.github.com/repos/DeveloperMezba/MJ-image-viewer/releases/latest"
-RAW_SCRIPT_URL = "https://raw.githubusercontent.com/DeveloperMezba/MJ-image-viewer/main/mj_viewer_app.py"
+VERSION = '2.1.0'
+EXTENSIONS = ('.mj', '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif')
+OUTPUT_EXTENSIONS = EXTENSIONS
+IMAGE_FILTER = 'Images (*.mj *.png *.jpg *.jpeg *.webp *.bmp *.gif)'
+EXPORT_FILTER = 'MJ image (*.mj);;PNG (*.png);;JPEG (*.jpg);;WebP (*.webp);;BMP (*.bmp);;GIF (*.gif)'
+MAX_PIXELS = 40_000_000
+MAX_BYTES = 160 * 1024 * 1024
+LEGACY_MAGIC = b'MJFORMAT'
+MAGIC = b'MJ2FMT\r\n'
+PREFIX = struct.Struct('>8sBBBBIII16s12s')
+HEADER_SIZE = PREFIX.size + 32
+XOR_TABLE = bytes(value ^ 0x5A for value in range(256))
+UNDO_LIMIT = 5
+UNDO_BYTES = 200 * 1024 * 1024   # undo snapshots never hold more than ~200 MB
+PREVIEW_MAX = 3072               # longest side of the on-screen preview bitmap
+RECENT_LIMIT = 10
+Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+ImageFile.LOAD_TRUNCATED_IMAGES = False
+warnings.filterwarnings('error', category=Image.DecompressionBombWarning)
 
-SECRET_KEY = 0x5A
-SUPPORTED_EXTENSIONS = ('.mj', '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif')
 
-class SmoothGraphicsView(QGraphicsView):
-    """
-    Custom QGraphicsView with smooth, mouse-centered zooming and grab-hand panning.
-    """
+# ======================================================================
+#  THEMES
+# ======================================================================
+THEMES = {
+    'dark': dict(
+        bg='#0f1217', panel='#161a21', panel2='#1d222b', hover='#272d39',
+        line='#2a303b', line2='#3a4252', fg='#e7eaf0', dim='#8d96a7',
+        accent='#22a455', accent_h='#2dbb64', view='#0b0d10', error='#ef6b6b'),
+    'light': dict(
+        bg='#f3f5f8', panel='#ffffff', panel2='#eef1f5', hover='#e1e6ed',
+        line='#dde2ea', line2='#b9c1cd', fg='#1c2430', dim='#667085',
+        accent='#1a7f37', accent_h='#17692f', view='#dfe3e9', error='#c0392b'),
+}
+
+STYLE_TEMPLATE = """
+QWidget {
+    color: @fg;
+    font-family: 'Segoe UI', 'Inter', 'Roboto', 'Noto Sans', 'Helvetica Neue', sans-serif;
+    font-size: 13px;
+}
+QMainWindow, QDialog { background-color: @bg; }
+QDialog { border: 1px solid @line; }
+QToolTip {
+    background-color: @panel2; color: @fg; border: 1px solid @line2;
+    padding: 4px 8px; border-radius: 4px;
+}
+QGraphicsView { border: none; }
+
+/* ===== BUTTONS ===== */
+QPushButton {
+    background-color: @panel2; color: @fg; border: 1px solid @line;
+    border-radius: 8px; padding: 6px 16px; font-weight: 500;
+    min-height: 30px; min-width: 72px;
+}
+QPushButton:hover { background-color: @hover; border-color: @accent; }
+QPushButton:pressed { background-color: @accent; border-color: @accent; color: #ffffff; }
+QPushButton:focus { border: 1px solid @accent; }
+QPushButton:disabled { background-color: @bg; color: @dim; border-color: @line; }
+
+/* ===== TOOLBAR ===== */
+QToolBar {
+    background-color: @panel; border: none; border-bottom: 1px solid @line;
+    spacing: 2px; padding: 4px 8px;
+}
+QToolBar::separator { background-color: @line; width: 1px; margin: 6px 6px; }
+QToolButton {
+    background-color: transparent; color: @fg; border: 1px solid transparent;
+    border-radius: 8px; padding: 5px 9px; margin: 1px;
+}
+QToolButton:hover { background-color: @hover; }
+QToolButton:pressed { background-color: @accent; color: #ffffff; }
+QToolButton:disabled { color: @dim; }
+
+/* ===== INPUTS ===== */
+QLineEdit, QSpinBox {
+    background-color: @panel; color: @fg; border: 1px solid @line2;
+    border-radius: 8px; padding: 6px 10px;
+    selection-background-color: @accent; selection-color: #ffffff;
+}
+QLineEdit:focus, QSpinBox:focus { border-color: @accent; }
+QLineEdit:disabled, QSpinBox:disabled {
+    background-color: @bg; color: @dim; border-color: @line;
+}
+QComboBox {
+    background-color: @panel; color: @fg; border: 1px solid @line2;
+    border-radius: 8px; padding: 4px 10px; min-height: 30px;
+}
+QComboBox:hover, QComboBox:focus { border-color: @accent; }
+QComboBox:disabled { background-color: @bg; color: @dim; border-color: @line; }
+QComboBox::drop-down { border: none; width: 26px; }
+QComboBox::down-arrow { image: url(@arrow); width: 12px; height: 12px; }
+QComboBox QAbstractItemView {
+    background-color: @panel; color: @fg; border: 1px solid @line2;
+    selection-background-color: @accent; selection-color: #ffffff; padding: 4px;
+    outline: none;
+}
+QCheckBox { spacing: 8px; }
+QCheckBox::indicator {
+    width: 18px; height: 18px; border: 1px solid @line2;
+    border-radius: 5px; background-color: @panel;
+}
+QCheckBox::indicator:hover { border-color: @accent; }
+QCheckBox::indicator:checked { background-color: @accent; border-color: @accent; image: url(@check); }
+QCheckBox::indicator:disabled { background-color: @bg; border-color: @line; }
+QCheckBox:disabled { color: @dim; }
+
+/* ===== SLIDERS ===== */
+QSlider::groove:horizontal { height: 4px; background: @line2; border-radius: 2px; }
+QSlider::sub-page:horizontal { background: @accent; border-radius: 2px; }
+QSlider::add-page:horizontal { background: @line2; border-radius: 2px; }
+QSlider::handle:horizontal {
+    background: @accent; width: 16px; height: 16px; margin: -6px 0; border-radius: 8px;
+}
+QSlider::handle:horizontal:hover { background: @accent_h; }
+
+/* ===== LISTS / PROGRESS ===== */
+QListWidget {
+    background-color: @panel; color: @fg; border: 1px solid @line;
+    border-radius: 8px; padding: 6px; outline: none;
+}
+QListWidget::item { padding: 6px 10px; border-radius: 6px; }
+QListWidget::item:selected { background-color: @accent; color: #ffffff; }
+QListWidget::item:hover:!selected { background-color: @hover; }
+QProgressBar {
+    background-color: @panel; border: 1px solid @line; border-radius: 8px;
+    text-align: center; color: @fg; min-height: 20px;
+}
+QProgressBar::chunk { background-color: @accent; border-radius: 7px; }
+
+/* ===== MENUS ===== */
+QMenuBar { background-color: @panel; color: @fg; border-bottom: 1px solid @line; padding: 2px 6px; }
+QMenuBar::item { padding: 6px 12px; border-radius: 6px; background: transparent; }
+QMenuBar::item:selected { background-color: @hover; }
+QMenu {
+    background-color: @panel; color: @fg; border: 1px solid @line2;
+    border-radius: 8px; padding: 6px;
+}
+QMenu::item { padding: 6px 28px 6px 10px; border-radius: 6px; margin: 1px 0; }
+QMenu::item:selected { background-color: @accent; color: #ffffff; }
+QMenu::item:disabled { color: @dim; }
+QMenu::separator { height: 1px; background: @line; margin: 4px 8px; }
+QMenu::icon { margin-left: 6px; }
+
+/* ===== STATUS BAR ===== */
+QStatusBar { background-color: @panel; color: @dim; border-top: 1px solid @line; }
+QStatusBar::item { border: none; }
+QStatusBar QLabel { color: @dim; padding: 0 10px; }
+
+/* ===== SCROLLBARS ===== */
+QScrollBar:vertical { background: transparent; width: 12px; margin: 0; }
+QScrollBar:horizontal { background: transparent; height: 12px; margin: 0; }
+QScrollBar::handle:vertical { background: @line2; border-radius: 4px; min-height: 28px; margin: 2px; }
+QScrollBar::handle:horizontal { background: @line2; border-radius: 4px; min-width: 28px; margin: 2px; }
+QScrollBar::handle:hover { background: @dim; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; background: none; border: none; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+
+QDialogButtonBox { padding: 6px; }
+QDialogButtonBox QPushButton { min-width: 76px; }
+"""
+
+
+def asset_dir():
+    path = Path(tempfile.gettempdir()) / 'mj_viewer_assets'
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def ensure_assets(name):
+    """Write the small PNGs (check mark, combo arrow) the stylesheet refers to."""
+    colors = THEMES[name]
+    folder = asset_dir()
+    check = folder / f'check_{name}.png'
+    arrow = folder / f'arrow_{name}.png'
+    pm = QPixmap(36, 36)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.scale(2, 2)
+    pen = QPen(QColor('#ffffff'), 2.2)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.drawPolyline(QPolygonF([QPointF(4.5, 9.5), QPointF(7.5, 12.5), QPointF(13.5, 5.5)]))
+    p.end()
+    pm.save(str(check), 'PNG')
+    pm = QPixmap(36, 36)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.scale(2, 2)
+    pen = QPen(QColor(colors['dim']), 2.0)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.drawPolyline(QPolygonF([QPointF(4, 6.5), QPointF(9, 11.5), QPointF(14, 6.5)]))
+    p.end()
+    pm.save(str(arrow), 'PNG')
+    return check.as_posix(), arrow.as_posix()
+
+
+def build_style(name):
+    colors = dict(THEMES[name])
+    colors['check'], colors['arrow'] = ensure_assets(name)
+    style = STYLE_TEMPLATE
+    for key in sorted(colors, key=len, reverse=True):
+        style = style.replace('@' + key, colors[key])
+    return style
+
+
+# ======================================================================
+#  ICONS (drawn in code so they follow the theme colour; no external files)
+# ======================================================================
+def _poly(p, *points):
+    p.drawPolyline(QPolygonF([QPointF(x, y) for x, y in points]))
+
+
+def _icon_open(p, c):
+    path = QPainterPath()
+    path.moveTo(3, 7); path.lineTo(9, 7); path.lineTo(11, 9.5); path.lineTo(21, 9.5)
+    path.lineTo(21, 19); path.lineTo(3, 19); path.closeSubpath()
+    p.drawPath(path)
+
+
+def _icon_folder(p, c):
+    for x, y in ((4, 4), (13, 4), (4, 13), (13, 13)):
+        p.drawRoundedRect(QRectF(x, y, 7, 7), 1.5, 1.5)
+
+
+def _icon_prev(p, c):
+    _poly(p, (15, 5), (8, 12), (15, 19))
+
+
+def _icon_next(p, c):
+    _poly(p, (9, 5), (16, 12), (9, 19))
+
+
+def _icon_rotate(p, c):
+    p.drawArc(QRectF(4, 4, 16, 16), 30 * 16, 290 * 16)
+    _poly(p, (19.5, 3), (19.5, 8.2), (14.3, 8.2))
+
+
+def _icon_rotate_left(p, c):
+    p.translate(24, 0)
+    p.scale(-1, 1)
+    _icon_rotate(p, c)
+
+
+def _icon_undo(p, c):
+    _poly(p, (9, 4), (4, 9), (9, 14))
+    path = QPainterPath()
+    path.moveTo(4, 9); path.lineTo(15, 9)
+    path.arcTo(QRectF(10, 9, 10, 10), 90, -180)
+    path.lineTo(11, 19)
+    p.drawPath(path)
+
+
+def _icon_edit(p, c):
+    for x, knob in ((6, 15), (12, 8), (18, 13)):
+        p.drawLine(QPointF(x, 4), QPointF(x, 20))
+        p.setBrush(QBrush(c))
+        p.drawEllipse(QPointF(x, knob), 2.4, 2.4)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+
+def _icon_save(p, c):
+    p.drawRoundedRect(QRectF(4, 4, 16, 16), 2, 2)
+    p.drawRect(QRectF(8, 4, 8, 5))
+    p.drawRect(QRectF(7, 13, 10, 7))
+
+
+def _icon_saveas(p, c):
+    p.drawRoundedRect(QRectF(3, 4, 14, 14), 2, 2)
+    p.drawRect(QRectF(6.5, 4, 7, 4))
+    p.drawLine(QPointF(17, 15), QPointF(22, 15))
+    p.drawLine(QPointF(19.5, 12.5), QPointF(19.5, 17.5))
+
+
+def _icon_fit(p, c):
+    _poly(p, (4, 9), (4, 4), (9, 4)); _poly(p, (15, 4), (20, 4), (20, 9))
+    _poly(p, (20, 15), (20, 20), (15, 20)); _poly(p, (9, 20), (4, 20), (4, 15))
+
+
+def _icon_zoom_in(p, c):
+    p.drawEllipse(QPointF(10, 10), 6, 6)
+    p.drawLine(QPointF(14.5, 14.5), QPointF(20, 20))
+    p.drawLine(QPointF(7.5, 10), QPointF(12.5, 10))
+    p.drawLine(QPointF(10, 7.5), QPointF(10, 12.5))
+
+
+def _icon_zoom_out(p, c):
+    p.drawEllipse(QPointF(10, 10), 6, 6)
+    p.drawLine(QPointF(14.5, 14.5), QPointF(20, 20))
+    p.drawLine(QPointF(7.5, 10), QPointF(12.5, 10))
+
+
+def _icon_actual(p, c):
+    p.drawRoundedRect(QRectF(2.5, 5.5, 19, 13), 2.5, 2.5)
+    font = QFont()
+    font.setPixelSize(9)
+    font.setBold(True)
+    p.setFont(font)
+    p.drawText(QRectF(2.5, 5.5, 19, 13), Qt.AlignmentFlag.AlignCenter, '1:1')
+
+
+def _icon_play(p, c):
+    p.setBrush(QBrush(c))
+    p.drawPolygon(QPolygonF([QPointF(8, 5), QPointF(19, 12), QPointF(8, 19)]))
+
+
+def _icon_convert(p, c):
+    p.drawLine(QPointF(4, 8), QPointF(19, 8)); _poly(p, (15, 4), (19, 8), (15, 12))
+    p.drawLine(QPointF(20, 16), QPointF(5, 16)); _poly(p, (9, 12), (5, 16), (9, 20))
+
+
+def _icon_info(p, c):
+    p.drawEllipse(QPointF(12, 12), 9, 9)
+    p.drawLine(QPointF(12, 11), QPointF(12, 17))
+    p.drawPoint(QPointF(12, 7.6))
+
+
+def _icon_theme(p, c):
+    p.drawEllipse(QPointF(12, 12), 8.5, 8.5)
+    p.setBrush(QBrush(c))
+    p.drawPie(QRectF(3.5, 3.5, 17, 17), 90 * 16, 180 * 16)
+
+
+def _icon_copy(p, c):
+    p.drawRoundedRect(QRectF(8, 8, 12, 12), 2, 2)
+    path = QPainterPath()
+    path.moveTo(16, 8); path.lineTo(16, 5); path.lineTo(5, 5); path.lineTo(5, 16); path.lineTo(8, 16)
+    p.drawPath(path)
+
+
+ICON_PAINTERS = {
+    'open': _icon_open, 'folder': _icon_folder, 'prev': _icon_prev, 'next': _icon_next,
+    'rotate': _icon_rotate, 'rotate_left': _icon_rotate_left, 'undo': _icon_undo,
+    'edit': _icon_edit, 'save': _icon_save, 'saveas': _icon_saveas, 'fit': _icon_fit,
+    'zoom_in': _icon_zoom_in, 'zoom_out': _icon_zoom_out, 'actual': _icon_actual,
+    'play': _icon_play, 'convert': _icon_convert, 'info': _icon_info,
+    'theme': _icon_theme, 'copy': _icon_copy, 'fullscreen': _icon_fit,
+}
+
+
+def make_icon(name, color, size=48):
+    painter_fn = ICON_PAINTERS[name]
+    normal = QPixmap(size, size)
+    normal.fill(Qt.GlobalColor.transparent)
+    disabled = QPixmap(size, size)
+    disabled.fill(Qt.GlobalColor.transparent)
+    icon = QIcon()
+    for target, tint, mode in ((normal, QColor(color), QIcon.Mode.Normal),
+                               (disabled, QColor(color), QIcon.Mode.Disabled)):
+        p = QPainter(target)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if mode == QIcon.Mode.Disabled:
+            p.setOpacity(0.35)
+        p.scale(size / 24, size / 24)
+        pen = QPen(tint, 1.9)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        painter_fn(p, tint)
+        p.end()
+        icon.addPixmap(target, mode)
+    return icon
+
+
+def app_icon():
+    size = 128
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setBrush(QBrush(QColor('#1f9d4d')))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawRoundedRect(QRectF(6, 6, 116, 116), 26, 26)
+    p.setPen(QPen(QColor('#ffffff')))
+    font = QFont()
+    font.setPixelSize(54)
+    font.setBold(True)
+    p.setFont(font)
+    p.drawText(QRectF(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, 'MJ')
+    p.end()
+    return QIcon(pm)
+
+
+class MJError(ValueError):
+    pass
+
+
+class PasswordRequired(MJError):
+    pass
+
+
+class WrongPassword(MJError):
+    pass
+
+
+def check_size(width, height):
+    if not (0 < width <= 16383 and 0 < height <= 16383):
+        raise MJError('Dimensions exceed the supported 16383-pixel side limit.')
+    if width * height > MAX_PIXELS:
+        raise MJError('Image exceeds the 40-megapixel safety limit.')
+
+
+def read_bounded(path):
+    with open(path, 'rb') as stream:
+        if os.fstat(stream.fileno()).st_size > MAX_BYTES:
+            raise MJError('Input exceeds the 160 MiB file limit.')
+        data = stream.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise MJError('Input exceeds the file limit.')
+    return data
+
+
+def fingerprint(path):
+    try:
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    except FileNotFoundError:
+        return None
+
+
+def atomic_blob(path, data, overwrite=False, expected=None, backup=True):
+    path = Path(os.path.abspath(path))
+    if path.is_symlink():
+        raise MJError('Refusing to overwrite a symbolic link. Choose another path.')
+    if not path.parent.is_dir():
+        raise MJError('The destination folder does not exist.')
+    if overwrite and fingerprint(path) != expected:
+        raise MJError('Destination changed since confirmation; save again.')
+    backup_path = None
+    if overwrite and expected is not None and backup:
+        backup_path = str(path) + '.bak-' + secrets.token_hex(6)
+        atomic_blob(backup_path, read_bounded(path), backup=False)
+    fd, temp = tempfile.mkstemp(prefix='.mj-', suffix='.tmp', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # mkstemp creates 0600 files; keep the original permissions on overwrite,
+        # otherwise use normal umask-based permissions.
+        try:
+            if overwrite and path.exists():
+                os.chmod(temp, os.stat(path).st_mode & 0o7777)
+            else:
+                mask = os.umask(0)
+                os.umask(mask)
+                os.chmod(temp, 0o666 & ~mask)
+        except OSError:
+            pass
+        if overwrite:
+            if fingerprint(path) != expected:
+                raise MJError('Destination changed during save; replacement cancelled.')
+            os.replace(temp, path)
+        else:
+            try:
+                os.link(temp, path)
+            except FileExistsError:
+                raise
+            except OSError:
+                # Filesystems without hard links (FAT/exFAT, some network shares):
+                # fall back to an exclusive create, which still never overwrites.
+                handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o666)
+                try:
+                    with os.fdopen(handle, 'wb') as stream:
+                        stream.write(data)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                except BaseException:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                    raise
+        if os.name == 'posix':
+            try:
+                directory = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.unlink(temp)
+        except FileNotFoundError:
+            pass
+    return backup_path
+
+
+def derive_key(password, salt):
+    if not password:
+        raise PasswordRequired('This MJ image needs a password.')
+    return Scrypt(salt=salt, length=32, n=2**15, r=8, p=1).derive(password.encode('utf-8'))
+
+
+def normalize(image):
+    alpha = 'A' in image.getbands() or 'transparency' in image.info
+    target = 'RGBA' if alpha else 'RGB'
+    result = image if image.mode == target else image.convert(target)
+    result.info.clear()
+    return result
+
+
+def webp_bytes(image):
+    output = io.BytesIO()
+    image.save(output, format='WEBP', lossless=True, quality=100, method=4, exact=True)
+    return output.getvalue()
+
+
+def open_webp(data, width, height, channels=None):
+    if data[:4] != b'RIFF' or data[8:12] != b'WEBP':
+        raise MJError('MJ payload is not WebP.')
+    if len(data) < 12 or int.from_bytes(data[4:8], 'little') + 8 != len(data):
+        raise MJError('Invalid WebP length or trailing data.')
+    with Image.open(io.BytesIO(data)) as image:
+        if image.format != 'WEBP' or image.size != (width, height):
+            raise MJError('Payload dimensions do not match the MJ header.')
+        if getattr(image, 'n_frames', 1) != 1:
+            raise MJError('Animated MJ payloads are not supported.')
+        check_size(*image.size)
+        image.load()
+        return image.convert('RGBA' if channels == 4 else 'RGB')
+
+
+def decode_mj_bytes(data, password=None):
+    if len(data) > MAX_BYTES:
+        raise MJError('MJ file exceeds the size limit.')
+    if data[:8] == LEGACY_MAGIC:
+        if len(data) < 17:
+            raise MJError('Truncated legacy MJ file.')
+        _, width, height = struct.unpack('>8sII', data[:16])
+        check_size(width, height)
+        payload = data[16:].translate(XOR_TABLE)
+        if payload[:4] == b'RIFF' and payload[8:12] == b'WEBP':
+            image = open_webp(payload, width, height)
+            encoding = 'legacy WebP'
+        else:
+            expected = width * height * 3
+            raw = None
+            try:
+                decoder = zlib.decompressobj()
+                candidate = decoder.decompress(payload, expected + 1)
+                if (len(candidate) == expected and decoder.eof
+                        and not decoder.unused_data and not decoder.unconsumed_tail):
+                    raw = candidate
+            except zlib.error:
+                pass
+            if raw is not None:
+                encoding = 'legacy zlib RGB'
+            elif len(payload) == expected:
+                raw = payload
+                encoding = 'legacy raw RGB'
+            else:
+                raise MJError('Damaged or unsupported legacy MJ payload.')
+            image = Image.frombytes('RGB', (width, height), raw)
+        return image, {'format': encoding, 'encrypted': False, 'frames': 1}
+    if len(data) < HEADER_SIZE or data[:8] != MAGIC:
+        raise MJError('Not a recognized MJ file.')
+    prefix = data[:PREFIX.size]
+    magic, version, flags, codec, channels, width, height, length, salt, nonce = PREFIX.unpack(prefix)
+    if version != 2 or flags not in (0, 1) or codec != 1 or channels not in (3, 4):
+        raise MJError('Unsupported MJ version, flags, codec or color mode.')
+    check_size(width, height)
+    if not length or length > MAX_BYTES - HEADER_SIZE or len(data) != HEADER_SIZE + length:
+        raise MJError('MJ payload length mismatch; file is truncated or has trailing data.')
+    digest = data[PREFIX.size:HEADER_SIZE]
+    payload = data[HEADER_SIZE:]
+    if not hmac.compare_digest(digest, hashlib.sha256(prefix + payload).digest()):
+        raise MJError('MJ integrity check failed. Restore a backup; do not overwrite this file.')
+    if flags == 1:
+        if length < 16:
+            raise MJError('Truncated encrypted payload.')
+        key = derive_key(password, salt)
+        try:
+            payload = AESGCM(key).decrypt(nonce, payload, prefix)
+        except InvalidTag as exc:
+            raise WrongPassword('Wrong password or tampered encrypted MJ file.') from exc
+    elif salt != bytes(16) or nonce != bytes(12):
+        raise MJError('Invalid unencrypted MJ header.')
+    image = open_webp(payload, width, height, channels)
+    return image, {'format': 'MJ2 / lossless WebP', 'encrypted': bool(flags), 'frames': 1}
+
+
+def encode_mj_bytes(image, password=None, legacy=False):
+    check_size(*image.size)
+    image = normalize(image)
+    if legacy:
+        if password:
+            raise MJError('Legacy MJ cannot use password encryption.')
+        payload = webp_bytes(image.convert('RGB'))
+        result = struct.pack('>8sII', LEGACY_MAGIC, *image.size) + payload.translate(XOR_TABLE)
+    else:
+        payload = webp_bytes(image)
+        encrypted = bool(password)
+        salt = secrets.token_bytes(16) if encrypted else bytes(16)
+        nonce = secrets.token_bytes(12) if encrypted else bytes(12)
+        length = len(payload) + (16 if encrypted else 0)
+        prefix = PREFIX.pack(MAGIC, 2, int(encrypted), 1, len(image.getbands()),
+                             *image.size, length, salt, nonce)
+        if encrypted:
+            payload = AESGCM(derive_key(password, salt)).encrypt(nonce, payload, prefix)
+        result = prefix + hashlib.sha256(prefix + payload).digest() + payload
+    if len(result) > MAX_BYTES:
+        raise MJError('Encoded file exceeds the 160 MiB limit.')
+    return result
+
+
+def load_image(path, password=None):
+    if not path:
+        raise MJError('No file path provided.')
+    with open(path, 'rb') as stream:
+        if os.fstat(stream.fileno()).st_size > MAX_BYTES:
+            raise MJError('Input exceeds the 160 MiB file limit.')
+        magic = stream.read(8)
+    if magic in (MAGIC, LEGACY_MAGIC) or Path(path).suffix.lower() == '.mj':
+        return decode_mj_bytes(read_bounded(path), password)
+    try:
+        source = Image.open(path)
+        check_size(*source.size)
+        frames = getattr(source, 'n_frames', 1)
+        fmt = source.format or 'Image'
+        source.seek(0)
+        source.load()
+        if source.getexif().get(0x0112, 1) not in (0, 1):
+            image = ImageOps.exif_transpose(source)
+        else:
+            image = source
+        image = normalize(image)
+        if image is source and frames > 1:
+            image = source.copy()
+        if image is not source:
+            source.close()
+    except UnidentifiedImageError as exc:
+        raise MJError('This file is not a supported or readable image.') from exc
+    except (OSError, SyntaxError, ValueError) as exc:
+        if isinstance(exc, MJError):
+            raise
+        raise MJError('The image is damaged or incomplete: ' + str(exc)) from exc
+    return image, {'format': fmt, 'encrypted': False, 'frames': frames}
+
+
+def load_for_view(path, password=None):
+    """Runs in the worker thread: decode AND build the screen bitmap, so the UI never stalls."""
+    image, info = load_image(path, password)
+    return image, info, preview_qimage(image)
+
+
+def flatten(image):
+    rgba = image.convert('RGBA')
+    background = Image.new('RGBA', image.size, 'white')
+    return Image.alpha_composite(background, rgba).convert('RGB')
+
+
+def encode_output(image, path, password=None, legacy=False):
+    if not path:
+        raise MJError('No output path provided.')
+    ext = Path(path).suffix.lower()
+    if ext == '.mj':
+        return encode_mj_bytes(image, password, legacy)
+    fmt = {'.jpg': 'JPEG', '.jpeg': 'JPEG', '.png': 'PNG', '.webp': 'WEBP',
+           '.bmp': 'BMP', '.gif': 'GIF'}.get(ext)
+    if not fmt:
+        raise MJError('Unsupported output extension.')
+    if password:
+        raise MJError('Only MJ2 output supports password protection.')
+    image = normalize(image)
+    if fmt in ('JPEG', 'BMP', 'GIF'):
+        image = flatten(image)
+    output = io.BytesIO()
+    kwargs = {'quality': 95} if fmt == 'JPEG' else {}
+    if fmt == 'WEBP':
+        kwargs = {'lossless': True, 'exact': True, 'method': 4}
+    image.save(output, format=fmt, **kwargs)
+    data = output.getvalue()
+    if len(data) > MAX_BYTES:
+        raise MJError('Output exceeds the 160 MiB limit.')
+    return data
+
+
+def scaled_copy(image, maximum):
+    width, height = image.size
+    scale = min(1.0, maximum[0] / width, maximum[1] / height)
+    if scale >= 1.0:
+        return image.copy()
+    size = (max(1, round(width * scale)), max(1, round(height * scale)))
+    return image.resize(size, Image.Resampling.LANCZOS, reducing_gap=2.0)
+
+
+def preview_qimage(image, maximum=(PREVIEW_MAX, PREVIEW_MAX)):
+    width, height = image.size
+    scale = min(1.0, maximum[0] / width, maximum[1] / height)
+    preview = image if scale >= 1.0 else scaled_copy(image, maximum)
+    if preview.mode not in ('RGB', 'RGBA'):
+        preview = preview.convert('RGBA')
+    rgba = preview.mode == 'RGBA'
+    data = preview.tobytes()
+    qimage = QImage(data, preview.width, preview.height, preview.width * (4 if rgba else 3),
+                    QImage.Format.Format_RGBA8888 if rgba else QImage.Format.Format_RGB888)
+    qimage.keepalive = data   # QImage does not own the buffer; no second copy needed
+    return qimage
+
+
+def display_pixmap(image, maximum=(PREVIEW_MAX, PREVIEW_MAX)):
+    return QPixmap.fromImage(preview_qimage(image, maximum))
+
+
+_LIBC = None
+
+
+def release_memory():
+    """Give freed image buffers back to the OS (Python/glibc keep them otherwise)."""
+    global _LIBC
+    gc.collect()
+    if sys.platform.startswith('linux'):
+        try:
+            if _LIBC is None:
+                _LIBC = ctypes.CDLL('libc.so.6')
+            _LIBC.malloc_trim(0)
+        except Exception:
+            pass
+
+
+def image_bytes(image):
+    return image.width * image.height * len(image.getbands())
+
+
+class Worker(QThread):
+    result = pyqtSignal(object)
+    failed = pyqtSignal(str, str)
+
+    def __init__(self, function, parent=None):
+        super().__init__(parent)
+        self.function = function
+
+    def run(self):
+        try:
+            self.result.emit(self.function())
+        except Exception as exc:
+            self.failed.emit(type(exc).__name__, str(exc))
+        finally:
+            self.function = None
+
+
+class ImageView(QGraphicsView):
+    viewChanged = pyqtSignal()
+    filesDropped = pyqtSignal(list)
+    doubleClicked = pyqtSignal()
+
     def __init__(self, scene, parent=None):
         super().__init__(scene, parent)
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        
-        self.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        self.setAcceptDrops(True)
+        self.fit_mode = True
+        self.setBackgroundBrush(Qt.GlobalColor.black)
+        self.hint = QLabel('Drop an image or folder here\nor press Ctrl+O to open', self.viewport())
+        self.hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.hint.setStyleSheet('font-size: 18px; background: transparent;')
+
+    def set_background(self, color, hint_color):
+        self.setBackgroundBrush(QBrush(QColor(color)))
+        self.hint.setStyleSheet(f'font-size: 18px; background: transparent; color: {hint_color};')
+
+    def fit_image(self):
+        bounds = self.scene().itemsBoundingRect()
+        if bounds.isEmpty():
+            return
+        self.resetTransform()
+        self.setSceneRect(bounds)
+        self.fitInView(bounds, Qt.AspectRatioMode.KeepAspectRatio)
+        self.centerOn(bounds.center())
+        self.fit_mode = True
+        self.viewChanged.emit()
+
+    def set_scale(self, target):
+        """Absolute zoom (1.0 = one scene pixel per screen pixel)."""
+        if self.scene().itemsBoundingRect().isEmpty():
+            return
+        target = min(64.0, max(0.001, target))
+        self.resetTransform()
+        self.scale(target, target)
+        self.centerOn(self.scene().itemsBoundingRect().center())
+        self.fit_mode = False
+        self.viewChanged.emit()
+
+    def zoom(self, factor):
+        scale = abs(self.transform().m11())
+        target = min(64.0, max(0.001, scale * factor))
+        if scale:
+            self.scale(target / scale, target / scale)
+        self.fit_mode = False
+        self.viewChanged.emit()
 
     def wheelEvent(self, event):
-        if not self.scene() or not self.scene().items():
+        delta = event.angleDelta().y() or event.pixelDelta().y()
+        if delta and not self.scene().itemsBoundingRect().isEmpty():
+            self.zoom(1.15 if delta > 0 else 1 / 1.15)
+            event.accept()
+        else:
             super().wheelEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.doubleClicked.emit()
+            event.accept()
+        else:
+            super().mouseDoubleClickEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.hint.setGeometry(self.viewport().rect())
+        if self.fit_mode:
+            QTimer.singleShot(0, self.refit_if_needed)
+
+    def refit_if_needed(self):
+        if self.fit_mode:
+            self.fit_image()
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        if event.mimeData().hasUrls():
+            paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+            event.acceptProposedAction()
+            if paths:
+                self.filesDropped.emit(paths)
+        else:
+            super().dropEvent(event)
+
+
+def apply_edits(image, operations, brightness, contrast, preview=False):
+    for operation in operations:
+        kind, value = operation
+        if kind == 'rotate':
+            image = image.transpose(Image.Transpose.ROTATE_270)
+        elif kind == 'mirror':
+            image = ImageOps.mirror(image)
+        elif kind == 'flip':
+            image = ImageOps.flip(image)
+        elif kind == 'crop':
+            width, height = image.size
+            if width / height > value:
+                crop_width = max(1, int(height * value))
+                left = (width - crop_width) // 2
+                image = image.crop((left, 0, left + crop_width, height))
+            else:
+                crop_height = max(1, int(width / value))
+                top = (height - crop_height) // 2
+                image = image.crop((0, top, width, top + crop_height))
+        elif kind in ('gray', 'invert'):
+            alpha_band = image.getchannel('A') if image.mode == 'RGBA' else None
+            color = image.convert('RGB')
+            color = ImageOps.grayscale(color).convert('RGB') if kind == 'gray' else ImageOps.invert(color)
+            if alpha_band is not None:
+                color.putalpha(alpha_band)
+            image = color
+        elif kind == 'resize':
+            target_width, source_width = value
+            width = max(1, round(image.width * target_width / source_width)) if preview else target_width
+            height = max(1, round(image.height * width / image.width))
+            check_size(width, height)
+            image = image.resize((width, height), Image.Resampling.LANCZOS)
+    if brightness == 100 and contrast == 100:
+        return image if image.mode in ('RGB', 'RGBA') else image.convert('RGB')
+    alpha = image.getchannel('A') if image.mode == 'RGBA' else None
+    rgb = image.convert('RGB')
+    if brightness != 100:
+        rgb = ImageEnhance.Brightness(rgb).enhance(brightness / 100)
+    if contrast != 100:
+        rgb = ImageEnhance.Contrast(rgb).enhance(contrast / 100)
+    if alpha is not None:
+        rgb.putalpha(alpha)
+    return rgb
+
+
+class Editor(QDialog):
+    def __init__(self, image, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('Edit Image — Changes stay in memory until saved')
+        self.resize(860, 650)
+        self.operations = []
+        self.original_size = image.size
+        self.preview_source = scaled_copy(image, (650, 430))
+        layout = QVBoxLayout(self)
+        self.preview = QLabel()
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setMinimumHeight(330)
+        layout.addWidget(self.preview, 1)
+        row = QHBoxLayout()
+        for label, kind in [('Rotate right', 'rotate'), ('Mirror', 'mirror'), ('Flip', 'flip'),
+                            ('Grayscale', 'gray'), ('Invert', 'invert')]:
+            button = QPushButton(label)
+            button.clicked.connect(lambda checked=False, k=kind: self.add_operation(k, None))
+            row.addWidget(button)
+        undo = QPushButton('Undo transform')
+        undo.clicked.connect(self.undo)
+        row.addWidget(undo)
+        layout.addLayout(row)
+        row = QHBoxLayout()
+        self.ratio = QComboBox()
+        for title, value in [('1:1', 1.0), ('16:9', 16/9), ('4:3', 4/3), ('3:4', 3/4), ('9:16', 9/16)]:
+            self.ratio.addItem(title, value)
+        row.addWidget(self.ratio)
+        crop = QPushButton('Center crop')
+        crop.clicked.connect(lambda: self.add_operation('crop', self.ratio.currentData()))
+        row.addWidget(crop)
+        resize = QPushButton('Resize width…')
+        resize.clicked.connect(self.resize_image)
+        row.addWidget(resize)
+        reset = QPushButton('Reset all')
+        reset.clicked.connect(self.reset)
+        row.addWidget(reset)
+        layout.addLayout(row)
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.refresh)
+        self.brightness = QSlider(Qt.Orientation.Horizontal)
+        self.contrast = QSlider(Qt.Orientation.Horizontal)
+        for label, slider in [('Brightness', self.brightness), ('Contrast', self.contrast)]:
+            caption = QLabel(f'{label}: 100%')
+            layout.addWidget(caption)
+            slider.setRange(0, 200)
+            slider.setValue(100)
+            slider.valueChanged.connect(lambda value, c=caption, t=label: c.setText(f'{t}: {value}%'))
+            slider.valueChanged.connect(lambda _: self.timer.start(75))
+            layout.addWidget(slider)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.refresh()
+
+    def has_changes(self):
+        return bool(self.operations) or self.brightness.value() != 100 or self.contrast.value() != 100
+
+    def dimensions(self):
+        width, height = self.original_size
+        for kind, value in self.operations:
+            if kind == 'rotate':
+                width, height = height, width
+            elif kind == 'crop':
+                if width / height > value:
+                    width = max(1, int(height * value))
+                else:
+                    height = max(1, int(width / value))
+            elif kind == 'resize':
+                target, _ = value
+                height = max(1, round(height * target / width))
+                width = target
+        return width, height
+
+    def resize_image(self):
+        width, height = self.dimensions()
+        maximum = min(16383, int(16383 * width / height),
+                      int(math.sqrt(MAX_PIXELS * width / height)))
+        value, ok = QInputDialog.getInt(self, 'Resize', 'New width (aspect ratio preserved):',
+                                        min(width, maximum), 1, max(1, maximum))
+        if ok:
+            try:
+                check_size(value, max(1, round(height * value / width)))
+                self.add_operation('resize', (value, width))
+            except MJError as exc:
+                QMessageBox.warning(self, 'Resize', str(exc))
+
+    def add_operation(self, kind, value):
+        if len(self.operations) >= 100:
+            QMessageBox.information(self, 'Editor', 'Apply these edits before adding more transforms.')
             return
+        self.operations.append((kind, value))
+        self.refresh()
 
-        zoom_in_factor = 1.12
-        zoom_out_factor = 1 / zoom_in_factor
+    def undo(self):
+        if self.operations:
+            self.operations.pop()
+            self.refresh()
 
-        if event.angleDelta().y() > 0:
-            self.scale(zoom_in_factor, zoom_in_factor)
-        elif event.angleDelta().y() < 0:
-            self.scale(zoom_out_factor, zoom_out_factor)
+    def reset(self):
+        self.operations.clear()
+        self.brightness.setValue(100)
+        self.contrast.setValue(100)
+        self.refresh()
+
+    def refresh(self):
+        operations = [op for op in self.operations if op[0] != 'resize']
+        image = apply_edits(self.preview_source, operations,
+                            self.brightness.value(), self.contrast.value(), True)
+        self.preview.setPixmap(display_pixmap(image, (650, 430)))
+        self.setWindowTitle('Edit Image — {} × {} — Preview'.format(*self.dimensions()))
 
 
-class ConverterDialog(QDialog):
-    """
-    Popup dialog window supporting single/multiple file conversions with full backward compatibility.
-    """
+class MJOptions(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("MJ Universal Image Converter")
-        self.resize(500, 380)
-        self.setStyleSheet("""
-            QDialog { background-color: #2b2b3b; color: #eceff4; }
-            QLabel { color: #d8dee9; font-weight: bold; font-size: 13px; }
-            QPushButton {
-                background-color: #3b4252; color: #eceff4;
-                border: 1px solid #4c566a; padding: 7px 14px;
-                border-radius: 6px; font-weight: bold;
-            }
-            QPushButton:hover { background-color: #434c5e; }
-            QPushButton#btnConvert {
-                background-color: #5e81ac; color: #ffffff; font-size: 14px;
-            }
-            QPushButton#btnConvert:hover { background-color: #81a1c1; }
-            QComboBox {
-                background-color: #3b4252; color: #eceff4;
-                border: 1px solid #4c566a; padding: 6px; border-radius: 6px;
-            }
-            QListWidget {
-                background-color: #1e1e2e; color: #a3be8c;
-                border: 1px solid #3b3b4b; border-radius: 6px; padding: 5px;
-            }
-        """)
-        self.selected_files = []
-        self.init_ui()
-
-    def init_ui(self):
+        self.setWindowTitle('MJ Output Options')
+        self.setMinimumWidth(440)
         layout = QVBoxLayout(self)
-        layout.setSpacing(12)
+        self.legacy = QCheckBox('Legacy MJ (RGB only; no integrity or encryption)')
+        self.protect = QCheckBox('Password-encrypt with AES-256-GCM')
+        layout.addWidget(self.legacy)
+        layout.addWidget(self.protect)
+        self.password = QLineEdit()
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password.setPlaceholderText('New password (at least 12 characters)')
+        self.confirm = QLineEdit()
+        self.confirm.setEchoMode(QLineEdit.EchoMode.Password)
+        self.confirm.setPlaceholderText('Repeat password')
+        layout.addWidget(self.password)
+        layout.addWidget(self.confirm)
+        note = QLabel('MJ2 detects corruption. Password encryption also detects tampering.\n'
+                      'There is no password recovery. Legacy readers cannot open MJ2.\n'
+                      'Backups retain the original file and its original protection.')
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        self.legacy.toggled.connect(self.update_fields)
+        self.protect.toggled.connect(self.update_fields)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.validate)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.update_fields()
 
-        file_group = QGroupBox("1. Select Images (Multiple Selection Allowed)")
-        file_group.setStyleSheet("QGroupBox { color: #88c0d0; font-weight: bold; border: 1px solid #4c566a; margin-top: 6px; padding-top: 10px; }")
-        fg_layout = QVBoxLayout(file_group)
+    def update_fields(self, *_):
+        if self.legacy.isChecked():
+            self.protect.setChecked(False)
+        self.protect.setEnabled(not self.legacy.isChecked())
+        enabled = self.protect.isChecked()
+        self.password.setEnabled(enabled)
+        self.confirm.setEnabled(enabled)
 
-        btn_browse = QPushButton("📁 Choose Input Files...")
-        btn_browse.clicked.connect(self.browse_files)
-        fg_layout.addWidget(btn_browse)
-
-        self.list_files = QListWidget()
-        fg_layout.addWidget(self.list_files)
-
-        layout.addWidget(file_group)
-
-        fmt_group = QGroupBox("2. Target Output Format")
-        fmt_group.setStyleSheet("QGroupBox { color: #88c0d0; font-weight: bold; border: 1px solid #4c566a; margin-top: 6px; padding-top: 10px; }")
-        fmt_layout = QHBoxLayout(fmt_group)
-
-        lbl_format = QLabel("Convert To:")
-        self.combo_target = QComboBox()
-        self.combo_target.addItems([".jpg", ".mj", ".png", ".jpeg", ".webp", ".bmp"])
-        
-        fmt_layout.addWidget(lbl_format)
-        fmt_layout.addWidget(self.combo_target)
-        fmt_layout.addStretch()
-
-        layout.addWidget(fmt_group)
-
-        self.btn_convert = QPushButton("🚀 Start Conversion")
-        self.btn_convert.setObjectName("btnConvert")
-        self.btn_convert.clicked.connect(self.process_conversion)
-        layout.addWidget(self.btn_convert)
-
-    def browse_files(self):
-        files, _ = QFileDialog.getOpenFileNames(
-            self,
-            "Select Images for Conversion",
-            "",
-            "All Supported Images (*.mj *.png *.jpg *.jpeg *.webp *.bmp *.gif);;MJ Images (*.mj);;Standard Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif)"
-        )
-        if files:
-            self.selected_files = files
-            self.list_files.clear()
-            for f in files:
-                self.list_files.addItem(os.path.basename(f))
-
-    def process_conversion(self):
-        if not self.selected_files:
-            QMessageBox.warning(self, "No Files Selected", "Please select at least one image file to convert.")
-            return
-
-        target_ext = self.combo_target.currentText().lower()
-        success_count = 0
-        error_count = 0
-
-        for file_path in self.selected_files:
-            try:
-                base_path = os.path.splitext(file_path)[0]
-                output_path = f"{base_path}_converted{target_ext}"
-                src_ext = os.path.splitext(file_path)[1].lower()
-
-                if src_ext == '.mj':
-                    img = self.decode_mj_file(file_path)
-                else:
-                    img = Image.open(file_path).convert('RGB')
-
-                if target_ext == '.mj':
-                    self.encode_mj_file(img, output_path)
-                else:
-                    if target_ext in ('.jpg', '.jpeg'):
-                        img = img.convert('RGB')
-                    img.save(output_path)
-
-                success_count += 1
-
-            except Exception as e:
-                error_count += 1
-
-        msg = f"Conversion finished!\n\nSuccessfully converted: {success_count} file(s)."
-        if error_count > 0:
-            msg += f"\nFailed: {error_count} file(s)."
-        
-        QMessageBox.information(self, "Conversion Complete", msg)
+    def validate(self):
+        if self.protect.isChecked():
+            if len(self.password.text()) < 12 or self.password.text() != self.confirm.text():
+                QMessageBox.warning(self, 'Password', 'Use at least 12 characters and match both entries.')
+                return
         self.accept()
 
-    def decode_mj_file(self, file_path):
-        with open(file_path, 'rb') as f:
-            header = f.read(16)
-            if len(header) < 16:
-                raise ValueError("Header missing or corrupted.")
-            magic, width, height = struct.unpack('>8sII', header)
-            if magic != b'MJFORMAT':
-                raise ValueError("Not a valid .mj format!")
-            encrypted_data = f.read()
-        
-        decrypted_data = bytes(b ^ SECRET_KEY for b in encrypted_data)
+    def values(self):
+        return (self.password.text() if self.protect.isChecked() else None, self.legacy.isChecked())
 
-        # 1. Try decoding as v1.0.5 WebP Stream
+
+class BatchWorker(QThread):
+    progress = pyqtSignal(int, str)
+    completed = pyqtSignal(int, int, bool)
+
+    def __init__(self, files, folder, extension, password, legacy, parent=None):
+        super().__init__(parent)
+        self.files = files
+        self.folder = folder
+        self.extension = extension
+        self.password = password
+        self.legacy = legacy
+        self.cancelled = threading.Event()
+
+    def run(self):
+        successes = 0
+        failures = 0
         try:
-            buffer = io.BytesIO(decrypted_data)
-            return Image.open(buffer).convert('RGB')
-        except Exception:
-            pass
+            for index, path in enumerate(self.files):
+                if self.cancelled.is_set():
+                    break
+                try:
+                    image, info = load_image(path)
+                    if info['frames'] > 1:
+                        raise MJError('Animated input skipped to avoid losing frames.')
+                    data = encode_output(image, 'image' + self.extension, self.password, self.legacy)
+                    if self.cancelled.is_set():
+                        break
+                    for attempt in range(1000):
+                        suffix = '' if attempt == 0 else '_' + str(attempt)
+                        output = Path(self.folder) / (Path(path).stem + '_converted' + suffix + self.extension)
+                        try:
+                            atomic_blob(output, data, backup=False)
+                            break
+                        except FileExistsError:
+                            continue
+                    else:
+                        raise MJError('Could not find an unused output name.')
+                    successes += 1
+                    message = 'Saved: ' + output.name
+                except Exception as exc:
+                    failures += 1
+                    message = Path(path).name + ': ' + str(exc)
+                self.progress.emit(index + 1, message)
+        finally:
+            self.password = None
+            self.completed.emit(successes, failures, self.cancelled.is_set())
 
-        # 2. Try decoding as v1.0.4 zlib Compressed Bytes
-        try:
-            raw_pixels = zlib.decompress(decrypted_data)
-            return Image.frombytes('RGB', (width, height), raw_pixels)
-        except Exception:
-            pass
 
-        # 3. Fallback to v1.0.0 - v1.0.3 Legacy Uncompressed Raw RGB Pixels
-        return Image.frombytes('RGB', (width, height), decrypted_data)
+class Converter(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('Batch Conversion — Originals are never replaced')
+        self.resize(650, 500)
+        self.files = []
+        self.worker = None
+        self.running = False
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel('Encrypted inputs and animated images are skipped.\n'
+                                'JPEG/BMP/GIF flatten transparency onto white. Metadata is removed.'))
+        self.choose = QPushButton('Choose images…')
+        self.choose.clicked.connect(self.browse)
+        layout.addWidget(self.choose)
+        self.log = QListWidget()
+        layout.addWidget(self.log)
+        self.target = QComboBox()
+        self.target.addItems(['.mj', '.png', '.jpg', '.webp', '.bmp', '.gif'])
+        layout.addWidget(self.target)
+        self.progress = QProgressBar()
+        layout.addWidget(self.progress)
+        self.start_button = QPushButton('Choose destination and convert')
+        self.start_button.clicked.connect(self.start)
+        layout.addWidget(self.start_button)
+        self.cancel = QPushButton('Cancel after current operation')
+        self.cancel.setEnabled(False)
+        self.cancel.clicked.connect(self.cancel_work)
+        layout.addWidget(self.cancel)
 
-    def encode_mj_file(self, img, output_path):
-        img = img.convert('RGB')
-        width, height = img.size
-        
-        buffer = io.BytesIO()
-        img.save(buffer, format='WEBP', lossless=True, quality=100)
-        compressed_bytes = buffer.getvalue()
-        
-        encrypted_pixels = bytearray(b ^ SECRET_KEY for b in compressed_bytes)
-        header = struct.pack('>8sII', b'MJFORMAT', width, height)
-        
-        with open(output_path, 'wb') as f:
-            f.write(header)
-            f.write(encrypted_pixels)
+    def browse(self):
+        files, _ = QFileDialog.getOpenFileNames(self, 'Choose inputs', '', IMAGE_FILTER)
+        if files:
+            self.files = files
+            self.log.clear()
+            self.log.addItems(files)
+
+    def start(self):
+        if not self.files:
+            QMessageBox.information(self, 'Batch conversion', 'Choose images first.')
+            return
+        folder = QFileDialog.getExistingDirectory(self, 'Output folder')
+        if not folder:
+            return
+        password, legacy = None, False
+        if self.target.currentText() == '.mj':
+            options = MJOptions(self)
+            if not options.exec():
+                return
+            password, legacy = options.values()
+        self.running = True
+        self.choose.setEnabled(False)
+        self.target.setEnabled(False)
+        self.start_button.setEnabled(False)
+        self.cancel.setEnabled(True)
+        self.progress.setRange(0, len(self.files))
+        self.progress.setValue(0)
+        self.log.clear()
+        self.worker = BatchWorker(list(self.files), folder, self.target.currentText(), password, legacy, self)
+        self.worker.progress.connect(self.on_progress)
+        self.worker.completed.connect(self.on_completed)
+        self.worker.finished.connect(self.on_finished)
+        self.worker.start()
+
+    def on_progress(self, value, message):
+        self.progress.setValue(value)
+        self.log.addItem(message)
+        self.log.scrollToBottom()
+
+    def on_completed(self, successes, failures, cancelled):
+        self.log.addItem(f'Done: {successes} saved; {failures} skipped/failed; cancelled: {cancelled}.')
+
+    def on_finished(self):
+        self.running = False
+        self.choose.setEnabled(True)
+        self.target.setEnabled(True)
+        self.start_button.setEnabled(True)
+        self.cancel.setEnabled(False)
+        self.worker.deleteLater()
+        self.worker = None
+
+    def cancel_work(self):
+        if self.worker:
+            self.worker.cancelled.set()
+            self.cancel.setEnabled(False)
+
+    def reject(self):
+        if self.running:
+            self.cancel_work()
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self.running:
+            self.cancel_work()
+            event.ignore()
+        else:
+            event.accept()
+
+
+
+
+def natural_key(path):
+    name = Path(path).name
+    return [int(token) if token.isdigit() else token.lower() for token in re.split(r'(\d+)', name)]
+
+
+def human_size(count):
+    value = float(count)
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if value < 1024 or unit == 'GB':
+            return f'{value:.0f} {unit}' if unit == 'B' else f'{value:.1f} {unit}'
+        value /= 1024
 
 
 class MJApp(QMainWindow):
+    TOOLBAR_ICON_ONLY = ('Prev', 'Next', 'Rotate', 'Rotate left', 'Undo', 'Zoom +', 'Zoom −', 'Actual size',
+                         'Slideshow')
+
     def __init__(self, initial_file=None):
         super().__init__()
-        self.current_file_path = None
-        self.folder_files = []
-        self.current_index = -1
-        self.image_info = {}
-        self.loaded_pil_image = None
-        self.current_rotation = 0
-
-        self.init_ui()
-
-        if initial_file and os.path.exists(initial_file):
-            self.load_file(initial_file)
-
-    def init_ui(self):
-        self.setWindowTitle("MJ Image Viewer")
-        self.resize(1050, 720)
-        
-        self.setStyleSheet("""
-            QMainWindow { background-color: #1e1e2e; }
-            QFrame#topBar { background-color: #2b2b3b; border-bottom: 1px solid #3b3b4b; }
-            QPushButton {
-                background-color: #3b4252; color: #eceff4;
-                border: 1px solid #4c566a; padding: 6px 12px;
-                border-radius: 6px; font-size: 13px; font-weight: bold;
-            }
-            QPushButton:hover { background-color: #434c5e; }
-            QPushButton:pressed { background-color: #5e81ac; }
-            QPushButton:disabled { background-color: #2e3440; color: #4c566a; border-color: #3b3b4b; }
-            QMenu {
-                background-color: #2b2b3b; color: #eceff4;
-                border: 1px solid #4c566a; padding: 5px;
-            }
-            QMenu::item {
-                padding: 8px 25px 8px 15px; border-radius: 4px;
-            }
-            QMenu::item:selected {
-                background-color: #5e81ac; color: #ffffff;
-            }
-            QLabel { color: #d8dee9; }
-        """)
-
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        main_layout = QVBoxLayout(central_widget)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
-
-        top_bar = QFrame()
-        top_bar.setObjectName("topBar")
-        top_layout = QHBoxLayout(top_bar)
-        top_layout.setContentsMargins(10, 8, 10, 8)
-        top_layout.setSpacing(8)
-
-        self.btn_prev = QPushButton("◀ Prev")
-        self.btn_prev.setToolTip("Previous image (Left Arrow)")
-        self.btn_prev.clicked.connect(self.show_prev_image)
-        self.btn_prev.setEnabled(False)
-        top_layout.addWidget(self.btn_prev)
-
-        self.btn_next = QPushButton("Next ▶")
-        self.btn_next.setToolTip("Next image (Right Arrow)")
-        self.btn_next.clicked.connect(self.show_next_image)
-        self.btn_next.setEnabled(False)
-        top_layout.addWidget(self.btn_next)
-
-        top_layout.addStretch()
-
-        self.lbl_status = QLabel("No image loaded")
-        self.lbl_status.setStyleSheet("color: #888c96; font-size: 13px; font-weight: bold;")
-        top_layout.addWidget(self.lbl_status)
-
-        top_layout.addStretch()
-
-        self.btn_rotate = QPushButton("🔄 Rotate")
-        self.btn_rotate.setToolTip("Rotate view 90° Right (Shortcut: R)")
-        self.btn_rotate.clicked.connect(self.rotate_image)
-        self.btn_rotate.setEnabled(False)
-        top_layout.addWidget(self.btn_rotate)
-
-        self.btn_zoom_in = QPushButton("➕ Zoom In")
-        self.btn_zoom_in.clicked.connect(self.zoom_in)
-        self.btn_zoom_in.setEnabled(False)
-        top_layout.addWidget(self.btn_zoom_in)
-
-        self.btn_zoom_out = QPushButton("➖ Zoom Out")
-        self.btn_zoom_out.clicked.connect(self.zoom_out)
-        self.btn_zoom_out.setEnabled(False)
-        top_layout.addWidget(self.btn_zoom_out)
-
-        self.btn_zoom_fit = QPushButton("🎯 Fit")
-        self.btn_zoom_fit.setToolTip("Reset Zoom & Rotation to Fit Screen")
-        self.btn_zoom_fit.clicked.connect(self.reset_zoom)
-        self.btn_zoom_fit.setEnabled(False)
-        top_layout.addWidget(self.btn_zoom_fit)
-
-        self.btn_menu = QPushButton("⋮ Options")
-        self.btn_menu.setStyleSheet("font-size: 15px; font-weight: bold; padding: 5px 14px;")
-        
-        self.options_menu = QMenu(self)
-        
-        action_open_file = QAction("📂 Open File...", self)
-        action_open_file.triggered.connect(self.open_file_dialog)
-        self.options_menu.addAction(action_open_file)
-
-        action_open_folder = QAction("📁 Open Folder...", self)
-        action_open_folder.triggered.connect(self.open_folder_dialog)
-        self.options_menu.addAction(action_open_folder)
-
-        self.options_menu.addSeparator()
-
-        action_convert = QAction("🔄 Image Converter...", self)
-        action_convert.triggered.connect(self.open_converter_dialog)
-        self.options_menu.addAction(action_convert)
-
-        action_save_as = QAction("💾 Save / Export Current Image As...", self)
-        action_save_as.triggered.connect(self.export_image_dialog)
-        self.options_menu.addAction(action_save_as)
-
-        self.options_menu.addSeparator()
-
-        action_details = QAction("ℹ️ File Details", self)
-        action_details.triggered.connect(self.show_details)
-        self.options_menu.addAction(action_details)
-
-        action_about = QAction("ℹ️ About", self)
-        action_about.triggered.connect(self.show_about_dialog)
-        self.options_menu.addAction(action_about)
-
-        self.btn_menu.setMenu(self.options_menu)
-        top_layout.addWidget(self.btn_menu)
-
-        main_layout.addWidget(top_bar)
-
+        self.image = None
+        self.path = None
+        self.info = {}
+        self.source_stamp = None
+        self.dirty = False
+        self.undo_stack = []
+        self.files = []
+        self.index = -1
+        self.busy = False
+        self.worker = None
+        self.failure_context = None
+        self.pending_job = None
+        self.preview_pixmap = None
+        self.full_active = False
+        self.full_worker = None
+        self.zoom_mode = Qt.TransformationMode.SmoothTransformation
+        self.trim_timer = QTimer(self)
+        self.trim_timer.setSingleShot(True)
+        self.trim_timer.setInterval(500)
+        self.trim_timer.timeout.connect(release_memory)
+        self.full_timer = QTimer(self)
+        self.full_timer.setSingleShot(True)
+        self.full_timer.setInterval(120)
+        self.full_timer.timeout.connect(self.build_full)
+        self.settings = QSettings('MJViewer', 'ImageViewer')
+        self.use_dark_theme = self.settings.value('dark', True, type=bool)
+        self.app = QApplication.instance()
+        self.slideshow = QTimer(self)
+        self.slideshow.setInterval(3000)
+        self.slideshow.timeout.connect(self.next_slide)
+        self.setWindowTitle('MJ Image Viewer ' + VERSION)
+        self.setWindowIcon(app_icon())
+        self.resize(1150, 780)
+        self.setAcceptDrops(True)
         self.scene = QGraphicsScene(self)
-        self.view = SmoothGraphicsView(self.scene, self)
-        self.view.setStyleSheet("background-color: #11111b; border: none;")
-        
-        self.pixmap_item = QGraphicsPixmapItem()
-        self.scene.addItem(self.pixmap_item)
+        self.item = QGraphicsPixmapItem()
+        self.item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        self.scene.addItem(self.item)
+        self.view = ImageView(self.scene, self)
+        self.view.viewChanged.connect(self.update_zoom_label)
+        self.view.filesDropped.connect(self.handle_drop)
+        self.view.doubleClicked.connect(self.toggle_zoom)
+        self.setCentralWidget(self.view)
+        self.toolbar = self.addToolBar('Image')
+        self.toolbar.setMovable(False)
+        self.acts = {}
+        self.icon_names = {}
+        self.build_actions()
+        self.build_menus_and_toolbar()
+        self.lbl_index = QLabel('')
+        self.lbl_dims = QLabel('')
+        self.lbl_zoom = QLabel('')
+        for label in (self.lbl_index, self.lbl_dims, self.lbl_zoom):
+            self.statusBar().addPermanentWidget(label)
+        self.apply_theme()
+        self.statusBar().showMessage('Open an image or drop a file/folder here.')
+        self.update_actions()
+        if initial_file:
+            QTimer.singleShot(0, lambda: self.open_path(initial_file))
 
-        main_layout.addWidget(self.view)
-
-        QShortcut(QKeySequence(Qt.Key.Key_Left), self, self.show_prev_image)
-        QShortcut(QKeySequence(Qt.Key.Key_Right), self, self.show_next_image)
-        QShortcut(QKeySequence(Qt.Key.Key_R), self, self.rotate_image)
-
-    def open_converter_dialog(self):
-        dlg = ConverterDialog(self)
-        dlg.exec()
-
-    def rotate_image(self):
-        if self.current_file_path:
-            self.current_rotation = (self.current_rotation + 90) % 360
-            self.pixmap_item.setRotation(self.current_rotation)
-            self.scene.setSceneRect(self.pixmap_item.boundingRect())
-            self.view.fitInView(self.pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
-
-    def zoom_in(self):
-        if self.current_file_path:
-            self.view.scale(1.15, 1.15)
-
-    def zoom_out(self):
-        if self.current_file_path:
-            self.view.scale(1 / 1.15, 1 / 1.15)
-
-    def reset_zoom(self):
-        if self.current_file_path:
-            self.current_rotation = 0
-            self.pixmap_item.setRotation(0)
-            self.view.resetTransform()
-            self.view.fitInView(self.pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
-
-    def decode_mj(self, file_path):
-        with open(file_path, 'rb') as f:
-            header = f.read(16)
-            if len(header) < 16:
-                raise ValueError("Header missing or corrupted.")
-
-            magic, width, height = struct.unpack('>8sII', header)
-            if magic != b'MJFORMAT':
-                raise ValueError("Not a valid .mj image format!")
-
-            encrypted_data = f.read()
-
-        decrypted_data = bytes(b ^ SECRET_KEY for b in encrypted_data)
-
-        # 1. Try decoding as v1.0.5 WebP Stream
-        try:
-            buffer = io.BytesIO(decrypted_data)
-            img = Image.open(buffer).convert('RGB')
-            return img, width, height
-        except Exception:
-            pass
-
-        # 2. Try decoding as v1.0.4 zlib Compressed Bytes
-        try:
-            raw_pixels = zlib.decompress(decrypted_data)
-            img = Image.frombytes('RGB', (width, height), raw_pixels)
-            return img, width, height
-        except Exception:
-            pass
-
-        # 3. Fallback to v1.0.0 - v1.0.3 Legacy Uncompressed Raw RGB Pixels
-        img = Image.frombytes('RGB', (width, height), decrypted_data)
-        return img, width, height
-
-    def open_file_dialog(self):
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Select Image",
-            "",
-            "Supported Images (*.mj *.png *.jpg *.jpeg *.webp *.bmp *.gif);;MJ Images (*.mj);;All Files (*)"
-        )
-        if file_path:
-            self.load_file(file_path)
-
-    def open_folder_dialog(self):
-        folder_dir = QFileDialog.getExistingDirectory(self, "Select Folder")
-        if folder_dir:
-            files = [
-                os.path.join(folder_dir, f) for f in os.listdir(folder_dir)
-                if f.lower().endswith(SUPPORTED_EXTENSIONS)
-            ]
-            files.sort(key=lambda x: x.lower())
-            if files:
-                self.folder_files = files
-                self.current_index = 0
-                self.load_file(self.folder_files[0], update_folder=False)
+    # ---------------------------------------------------------------- actions
+    def add_action(self, title, callback, shortcut=None, icon=None):
+        action = QAction(title, self)
+        action.triggered.connect(lambda checked=False: callback())
+        if shortcut:
+            if isinstance(shortcut, (list, tuple)):
+                action.setShortcuts([QKeySequence(s) for s in shortcut])
             else:
-                QMessageBox.information(self, "No Images", "No supported images found in this folder.")
+                action.setShortcut(QKeySequence(shortcut))
+        action.setToolTip(title + (f'  ({action.shortcut().toString()})' if shortcut else ''))
+        self.acts[title] = action
+        if icon:
+            self.icon_names[title] = icon
+        return action
 
-    def export_image_dialog(self):
-        if not self.loaded_pil_image:
-            QMessageBox.warning(self, "Export Error", "No image loaded to export.")
+    def build_actions(self):
+        a = self.add_action
+        a('Open', self.open_dialog, 'Ctrl+O', 'open')
+        a('Folder', self.folder_dialog, 'Ctrl+Shift+O', 'folder')
+        a('Prev', lambda: self.navigate(-1), 'Left', 'prev')
+        a('Next', lambda: self.navigate(1), ['Right', 'Space'], 'next')
+        a('First', lambda: self.go_to(0), 'Home')
+        a('Last', lambda: self.go_to(len(self.files) - 1), 'End')
+        a('Edit', self.edit_image, 'Ctrl+E', 'edit')
+        a('Rotate', lambda: self.rotate_image(True), 'R', 'rotate')
+        a('Rotate left', lambda: self.rotate_image(False), 'Shift+R', 'rotate_left')
+        a('Undo', self.undo, 'Ctrl+Z', 'undo')
+        a('Save', self.save, 'Ctrl+S', 'save')
+        a('Save as', lambda: self.save(True), 'Ctrl+Shift+S', 'saveas')
+        a('Copy image', self.copy_image, 'Ctrl+C', 'copy')
+        a('Fit', self.view.fit_image, 'F', 'fit')
+        a('Zoom +', lambda: self.view.zoom(1.2), ['+', '=', 'Ctrl++'], 'zoom_in')
+        a('Zoom −', lambda: self.view.zoom(1 / 1.2), ['-', 'Ctrl+-'], 'zoom_out')
+        a('Actual size', self.actual_size, '1', 'actual')
+        a('Slideshow', self.toggle_slideshow, 'F5', 'play')
+        a('Batch convert', self.convert, 'Ctrl+B', 'convert')
+        a('Details', self.details, 'Ctrl+I', 'info')
+        a('Fullscreen', self.toggle_fullscreen, 'F11', 'fullscreen')
+        a('Toggle Light/Dark', self.toggle_theme, 'Ctrl+T', 'theme')
+        a('Quit', self.close, 'Ctrl+Q')
+
+    def build_menus_and_toolbar(self):
+        acts = self.acts
+        file_menu = self.menuBar().addMenu('File')
+        for title in ('Open', 'Folder'):
+            file_menu.addAction(acts[title])
+        self.recent_menu = file_menu.addMenu('Open recent')
+        file_menu.addSeparator()
+        for title in ('Save', 'Save as', 'Copy image'):
+            file_menu.addAction(acts[title])
+        file_menu.addSeparator()
+        file_menu.addAction(acts['Quit'])
+        edit_menu = self.menuBar().addMenu('Edit')
+        for title in ('Undo', 'Edit', 'Rotate', 'Rotate left'):
+            edit_menu.addAction(acts[title])
+        view_menu = self.menuBar().addMenu('View')
+        for title in ('Prev', 'Next', 'First', 'Last'):
+            view_menu.addAction(acts[title])
+        view_menu.addSeparator()
+        for title in ('Zoom +', 'Zoom −', 'Fit', 'Actual size'):
+            view_menu.addAction(acts[title])
+        view_menu.addSeparator()
+        view_menu.addAction(acts['Slideshow'])
+        tools = self.menuBar().addMenu('Tools')
+        for title in ('Batch convert', 'Details', 'Fullscreen', 'Toggle Light/Dark'):
+            tools.addAction(acts[title])
+        layout = ['Open', 'Folder', None, 'Prev', 'Next', None, 'Rotate left', 'Rotate', 'Edit', 'Undo', None,
+                  'Save', 'Save as', None, 'Zoom −', 'Zoom +', 'Fit', 'Actual size', None, 'Slideshow']
+        for title in layout:
+            if title is None:
+                self.toolbar.addSeparator()
+                continue
+            self.toolbar.addAction(acts[title])
+            button = self.toolbar.widgetForAction(acts[title])
+            if isinstance(button, QToolButton):
+                style = (Qt.ToolButtonStyle.ToolButtonIconOnly if title in self.TOOLBAR_ICON_ONLY
+                         else Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+                button.setToolButtonStyle(style)
+        self.rebuild_recent()
+
+    def refresh_icons(self):
+        color = THEMES['dark' if self.use_dark_theme else 'light']['fg']
+        for title, name in self.icon_names.items():
+            self.acts[title].setIcon(make_icon(name, color))
+
+    def update_actions(self):
+        has_image = self.image is not None
+        for title, action in self.acts.items():
+            action.setEnabled(not self.busy)
+        for title in ('Edit', 'Rotate', 'Rotate left', 'Save', 'Save as', 'Fit', 'Zoom +', 'Zoom −',
+                      'Actual size', 'Details', 'Copy image'):
+            self.acts[title].setEnabled(not self.busy and has_image)
+        self.acts['Undo'].setEnabled(not self.busy and bool(self.undo_stack))
+        self.acts['Prev'].setEnabled(not self.busy and self.index > 0)
+        self.acts['Next'].setEnabled(not self.busy and 0 <= self.index < len(self.files) - 1)
+        self.acts['First'].setEnabled(not self.busy and self.index > 0)
+        self.acts['Last'].setEnabled(not self.busy and 0 <= self.index < len(self.files) - 1)
+        self.acts['Slideshow'].setEnabled(len(self.files) > 1 and (not self.busy or self.slideshow.isActive()))
+        self.acts['Quit'].setEnabled(True)
+        self.acts['Toggle Light/Dark'].setEnabled(True)
+        self.acts['Fullscreen'].setEnabled(True)
+
+    # ------------------------------------------------------------------ jobs
+    def run_job(self, function, callback, failure_context=None):
+        if self.busy:
+            return False
+        self.busy = True
+        self.failure_context = failure_context
+        self.update_actions()
+        self.statusBar().showMessage('Working…')
+        self.worker = Worker(function, self)
+        self.worker.result.connect(callback)
+        self.worker.failed.connect(self.job_failed)
+        self.worker.finished.connect(self.job_finished)
+        self.worker.start()
+        return True
+
+    def after_idle(self, function):
+        """Run now if idle, otherwise as soon as the current job has fully finished."""
+        if self.busy:
+            self.pending_job = function
+        else:
+            function()
+
+    def job_failed(self, kind, message):
+        self.slideshow.stop()
+        context = self.failure_context
+        if kind in ('PasswordRequired', 'WrongPassword') and context:
+            prompt = 'Enter decryption password:' if kind == 'PasswordRequired' else 'Wrong password. Try again:'
+            password, ok = QInputDialog.getText(self, 'Password Required', prompt, QLineEdit.EchoMode.Password)
+            if ok and password:
+                path = context[0]
+                self.after_idle(lambda: self.run_job(lambda: load_for_view(path, password),
+                                                     lambda result: self.set_image(result, *context), context))
+            return
+        QMessageBox.warning(self, 'Operation Failed', message)
+
+    def job_finished(self):
+        self.busy = False
+        self.failure_context = None
+        self.update_actions()
+        if self.statusBar().currentMessage() == 'Working…':
+            self.statusBar().clearMessage()
+        worker, self.worker = self.worker, None
+        if worker is not None:
+            worker.deleteLater()
+        self.trim_timer.start()
+        job, self.pending_job = self.pending_job, None
+        if job:
+            job()
+
+    # ----------------------------------------------------------------- theme
+    def apply_theme(self):
+        name = 'dark' if self.use_dark_theme else 'light'
+        self.app.setStyleSheet(build_style(name))
+        colors = THEMES[name]
+        self.view.set_background(colors['view'], colors['dim'])
+        self.refresh_icons()
+
+    def toggle_theme(self):
+        self.use_dark_theme = not self.use_dark_theme
+        self.settings.setValue('dark', self.use_dark_theme)
+        self.apply_theme()
+
+    # --------------------------------------------------------------- display
+    def show_image(self, qimage=None):
+        if qimage is None:
+            qimage = preview_qimage(self.image)
+        self.preview_pixmap = QPixmap.fromImage(qimage)
+        self.full_active = False
+        self.full_timer.stop()
+        self.item.setPixmap(self.preview_pixmap)
+        # The scene always has the image's real size, so view scale == real zoom.
+        self.item.setScale(self.image.width / self.preview_pixmap.width())
+        self.view.hint.setVisible(False)
+        self.view.fit_image()
+        self.update_title()
+        self.update_status()
+        self.update_actions()
+
+    def set_image(self, result, path=None, files=None, index=None):
+        self.image, self.info = result[0], result[1]
+        qimage = result[2] if len(result) > 2 else None
+        if path is not None:
+            self.path = path
+        if files is not None:
+            self.files, self.index = files, index
+        self.undo_stack.clear()
+        self.dirty = False
+        self.source_stamp = fingerprint(self.path) if self.path else None
+        self.show_image(qimage)
+        if self.path:
+            self.add_recent(self.path)
+
+    def update_title(self):
+        name = Path(self.path).name if self.path else 'Untitled'
+        dirty = ' *' if self.dirty else ''
+        self.setWindowTitle(f'{name}{dirty} — MJ Image Viewer {VERSION}')
+
+    def update_status(self):
+        if self.image is None:
+            self.lbl_index.setText('')
+            self.lbl_dims.setText('')
+            self.lbl_zoom.setText('')
+            return
+        if self.files and 0 <= self.index < len(self.files):
+            self.lbl_index.setText(f'{self.index + 1} / {len(self.files)}')
+        else:
+            self.lbl_index.setText('')
+        extra = '  •  encrypted' if self.info.get('encrypted') else ''
+        self.lbl_dims.setText(f'{self.image.width} × {self.image.height}{extra}')
+        self.update_zoom_label()
+
+    def real_zoom(self):
+        if self.image is None or self.item.pixmap().isNull():
+            return None
+        return abs(self.view.transform().m11())
+
+    def preview_ratio(self):
+        if self.preview_pixmap is None or self.image is None:
+            return 1.0
+        return self.preview_pixmap.width() / self.image.width
+
+    def update_zoom_label(self):
+        zoom = self.real_zoom()
+        if zoom is None:
+            self.lbl_zoom.setText('')
+            return
+        self.lbl_zoom.setText(f'{zoom * 100:.0f}%')
+        # Smooth when shrinking, crisp (and faster) when magnifying.
+        mode = (Qt.TransformationMode.SmoothTransformation if zoom < 1.0
+                else Qt.TransformationMode.FastTransformation)
+        if mode != self.zoom_mode:
+            self.zoom_mode = mode
+            self.item.setTransformationMode(mode)
+        ratio = self.preview_ratio()
+        if ratio < 0.999:
+            if zoom > ratio * 1.05 and not self.full_active:
+                self.full_timer.start()
+            elif zoom < ratio * 0.95 and self.full_active:
+                self.drop_full()
+
+    def build_full(self):
+        """Zoomed past the preview's resolution: build a sharp full-size bitmap (only while needed)."""
+        image = self.image
+        zoom = self.real_zoom()
+        if (image is None or zoom is None or self.full_active
+                or (self.full_worker is not None and self.full_worker.isRunning())
+                or zoom <= self.preview_ratio() * 1.05):
             return
 
-        save_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Image As",
-            "",
-            "JPEG Image (*.jpg *.jpeg);;PNG Image (*.png);;BMP Image (*.bmp)"
-        )
-        if save_path:
+        def done(result):
+            built, qimage = result
+            zoom_now = self.real_zoom()
+            if built is not self.image or self.full_active or zoom_now is None \
+                    or zoom_now <= self.preview_ratio() * 0.95:
+                return
+            self.item.setPixmap(QPixmap.fromImage(qimage))
+            self.item.setScale(1.0)
+            self.full_active = True
+
+        def cleared():
+            self.full_worker = None
+
+        worker = Worker(lambda: (image, preview_qimage(image, (10 ** 6, 10 ** 6))), self)
+        worker.result.connect(done)
+        worker.failed.connect(lambda *_: None)
+        worker.finished.connect(cleared)
+        worker.finished.connect(worker.deleteLater)
+        self.full_worker = worker
+        worker.start()
+
+    def drop_full(self):
+        if self.full_active and self.preview_pixmap is not None:
+            self.item.setPixmap(self.preview_pixmap)
+            self.item.setScale(1.0 / self.preview_ratio())
+            self.full_active = False
+            self.trim_timer.start()
+
+    def actual_size(self):
+        if self.image is not None:
+            self.view.set_scale(1.0)
+
+    def toggle_zoom(self):
+        if self.image is None:
+            return
+        if self.view.fit_mode:
+            self.actual_size()
+        else:
+            self.view.fit_image()
+
+    # ------------------------------------------------------- opening images
+    def confirm_discard(self):
+        if not self.dirty:
+            return True
+        self.slideshow.stop()
+        box = QMessageBox.question(self, 'Unsaved Changes',
+                                   'You have unsaved changes. Discard them and continue?',
+                                   QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                                   QMessageBox.StandardButton.Cancel)
+        return box == QMessageBox.StandardButton.Discard
+
+    def scan_folder(self, abs_path, force=False):
+        if not force and abs_path in self.files:
+            return self.files, self.files.index(abs_path)
+        try:
+            found = sorted((str(p.absolute()) for p in Path(abs_path).parent.iterdir()
+                            if p.is_file() and p.suffix.lower() in EXTENSIONS), key=natural_key)
+        except OSError:
+            found = []
+        if abs_path not in found:
+            return [abs_path], 0
+        return found, found.index(abs_path)
+
+    def open_dialog(self):
+        path, _ = QFileDialog.getOpenFileName(self, 'Open Image', '', IMAGE_FILTER)
+        if path:
+            self.open_path(path)
+
+    def folder_dialog(self):
+        folder = QFileDialog.getExistingDirectory(self, 'Open Folder')
+        if folder:
+            self.open_folder(folder)
+
+    def open_folder(self, folder):
+        try:
+            files = sorted((str(p.absolute()) for p in Path(folder).iterdir()
+                            if p.is_file() and p.suffix.lower() in EXTENSIONS), key=natural_key)
+        except OSError as exc:
+            QMessageBox.warning(self, 'Open Folder', f'Cannot read this folder: {exc}')
+            return
+        if not files:
+            QMessageBox.information(self, 'Open Folder', 'No supported images were found in this folder.')
+            return
+        self.open_path(files[0])
+
+    def open_path(self, path):
+        if not path or self.busy:
+            return
+        if not self.confirm_discard():
+            return
+        abs_path = str(Path(path).absolute())
+        files, index = self.scan_folder(abs_path)
+        context = (abs_path, files, index)
+        # State (path / file list / index) is committed only after the load succeeds.
+        self.run_job(lambda: load_for_view(abs_path), lambda result: self.set_image(result, *context), context)
+
+    def go_to(self, index):
+        if self.busy or not self.files:
+            return
+        index = max(0, min(len(self.files) - 1, index))
+        if index != self.index:
+            self.open_path(self.files[index])
+
+    def navigate(self, offset):
+        self.go_to(self.index + offset)
+
+    def next_slide(self):
+        if self.busy:
+            return
+        if self.dirty or len(self.files) < 2:
+            self.slideshow.stop()
+            return
+        self.open_path(self.files[(self.index + 1) % len(self.files)])
+
+    def toggle_slideshow(self):
+        if self.slideshow.isActive():
+            self.slideshow.stop()
+            self.statusBar().showMessage('Slideshow stopped.', 3000)
+        elif len(self.files) > 1:
+            self.slideshow.start()
+            self.statusBar().showMessage('Slideshow running…', 3000)
+
+    # ---------------------------------------------------------------- recent
+    def recent_list(self):
+        value = self.settings.value('recent', [])
+        if isinstance(value, str):
+            value = [value]
+        return [str(v) for v in (value or [])]
+
+    def add_recent(self, path):
+        recent = [p for p in self.recent_list() if p != path]
+        recent.insert(0, path)
+        self.settings.setValue('recent', recent[:RECENT_LIMIT])
+        self.rebuild_recent()
+
+    def rebuild_recent(self):
+        self.recent_menu.clear()
+        recent = [p for p in self.recent_list() if os.path.exists(p)]
+        for path in recent:
+            action = self.recent_menu.addAction(Path(path).name)
+            action.setToolTip(path)
+            action.triggered.connect(lambda checked=False, p=path: self.open_path(p))
+        if recent:
+            self.recent_menu.addSeparator()
+            self.recent_menu.addAction('Clear list').triggered.connect(self.clear_recent)
+        self.recent_menu.setEnabled(bool(recent))
+
+    def clear_recent(self):
+        self.settings.setValue('recent', [])
+        self.rebuild_recent()
+
+    # --------------------------------------------------------------- editing
+    def push_undo(self, entry):
+        """entry = ('image', snapshot, was_dirty) or ('rotate', inverse_method, was_dirty).
+        Rotations are undone by rotating back, so they cost no memory at all."""
+        self.undo_stack.append(entry)
+        total = sum(image_bytes(e[1]) for e in self.undo_stack if e[0] == 'image')
+        while len(self.undo_stack) > 1 and (len(self.undo_stack) > UNDO_LIMIT or total > UNDO_BYTES):
+            old = self.undo_stack.pop(0)
+            if old[0] == 'image':
+                total -= image_bytes(old[1])
+
+    def apply_change(self, make_image, undo_entry=None):
+        """Compute the new image and its screen bitmap off the UI thread, then swap it in."""
+        entry = undo_entry or ('image', self.image, self.dirty)
+        entry = (entry[0], entry[1], self.dirty)
+
+        def job():
+            image = make_image()
+            return image, preview_qimage(image)
+
+        def done(result):
+            self.push_undo(entry)
+            self.image, qimage = result
+            self.dirty = True
+            self.show_image(qimage)
+
+        self.run_job(job, done)
+
+    def edit_image(self):
+        if self.image is None or self.busy:
+            return
+        source = self.image
+        dialog = Editor(source, self)
+        if dialog.exec() and dialog.has_changes():
+            operations = list(dialog.operations)
+            brightness, contrast = dialog.brightness.value(), dialog.contrast.value()
+            self.apply_change(lambda: apply_edits(source, operations, brightness, contrast))
+
+    def rotate_image(self, clockwise=True):
+        if self.image is None or self.busy:
+            return
+        source = self.image
+        method = Image.Transpose.ROTATE_270 if clockwise else Image.Transpose.ROTATE_90
+        inverse = Image.Transpose.ROTATE_90 if clockwise else Image.Transpose.ROTATE_270
+        self.apply_change(lambda: source.transpose(method), ('rotate', inverse, None))
+
+    def undo(self):
+        if not self.undo_stack or self.busy:
+            return
+        kind, payload, dirty = self.undo_stack[-1]
+        current = self.image
+
+        def job():
+            image = payload if kind == 'image' else current.transpose(payload)
+            return image, preview_qimage(image)
+
+        def done(result):
+            self.undo_stack.pop()
+            self.image, qimage = result
+            self.dirty = dirty
+            self.show_image(qimage)
+
+        self.run_job(job, done)
+
+    def copy_image(self):
+        if self.image is None:
+            return
+        qimage = preview_qimage(self.image, (10 ** 6, 10 ** 6))
+        QApplication.clipboard().setImage(qimage)
+        del qimage
+        self.trim_timer.start()
+        self.statusBar().showMessage('Image copied to clipboard.', 3000)
+
+    # ---------------------------------------------------------------- saving
+    def save(self, save_as=False):
+        if self.image is None or self.busy:
+            return
+        path = self.path
+        if save_as or not path or Path(path).suffix.lower() != '.mj':
+            path, selected = QFileDialog.getSaveFileName(self, 'Save Image', path or '', EXPORT_FILTER)
+            if not path:
+                return
+            if Path(path).suffix.lower() not in OUTPUT_EXTENSIONS:
+                match = re.search(r'\*(\.\w+)', selected or '')
+                path += match.group(1) if match else '.mj'
+        password, legacy = None, False
+        if Path(path).suffix.lower() == '.mj':
+            options = MJOptions(self)
+            if not options.exec():
+                return
+            password, legacy = options.values()
+        exists = os.path.lexists(path)
+        expected = (self.source_stamp if path == self.path else fingerprint(path)) if exists else None
+        image = self.image
+
+        def do_save():
+            data = encode_output(image, path, password, legacy)
+            return atomic_blob(path, data, overwrite=exists, expected=expected)
+
+        def on_saved(backup):
+            self.path = path
+            self.files, self.index = self.scan_folder(str(Path(path).absolute()), force=True)
+            self.source_stamp = fingerprint(path)
+            self.dirty = False
+            self.undo_stack.clear()
+            self.update_title()
+            self.update_status()
+            self.update_actions()
+            self.add_recent(path)
+            message = f'Saved to {Path(path).name}'
+            if backup:
+                message += ' (backup of the previous file created)'
+            self.statusBar().showMessage(message, 5000)
+
+        self.run_job(do_save, on_saved)
+
+    def convert(self):
+        Converter(self).exec()
+
+    def details(self):
+        if not self.info or self.image is None:
+            return
+        lines = []
+        if self.path:
+            lines.append(f'File: {Path(self.path).name}')
+            lines.append(f'Folder: {Path(self.path).parent}')
             try:
-                self.loaded_pil_image.save(save_path)
-                QMessageBox.information(self, "Success", f"Image exported successfully to:\n{save_path}")
-            except Exception as e:
-                QMessageBox.critical(self, "Export Failed", str(e))
+                lines.append(f'Size on disk: {human_size(os.stat(self.path).st_size)}')
+            except OSError:
+                pass
+        lines += [f"Format: {self.info.get('format')}",
+                  f"Encrypted: {self.info.get('encrypted')}",
+                  f"Frames: {self.info.get('frames')}",
+                  f'Dimensions: {self.image.width} × {self.image.height} '
+                  f'({self.image.width * self.image.height / 1e6:.1f} MP)',
+                  f'Color mode: {self.image.mode}',
+                  f'Unsaved changes: {"yes" if self.dirty else "no"}']
+        QMessageBox.information(self, 'Image Details', '\n'.join(lines))
 
-    def scan_folder(self, current_file):
-        folder_dir = os.path.dirname(current_file)
-        try:
-            files = [
-                os.path.join(folder_dir, f) for f in os.listdir(folder_dir)
-                if f.lower().endswith(SUPPORTED_EXTENSIONS)
-            ]
-            files.sort(key=lambda x: x.lower())
-            self.folder_files = files
-            self.current_index = self.folder_files.index(current_file) if current_file in self.folder_files else -1
-        except Exception:
-            self.folder_files = [current_file]
-            self.current_index = 0
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
 
-        self.update_nav_buttons()
-
-    def update_nav_buttons(self):
-        has_multiple = len(self.folder_files) > 1
-        self.btn_prev.setEnabled(has_multiple)
-        self.btn_next.setEnabled(has_multiple)
-
-    def show_prev_image(self):
-        if self.folder_files and self.current_index > 0:
-            self.current_index -= 1
-            self.load_file(self.folder_files[self.current_index], update_folder=False)
-
-    def show_next_image(self):
-        if self.folder_files and self.current_index < len(self.folder_files) - 1:
-            self.current_index += 1
-            self.load_file(self.folder_files[self.current_index], update_folder=False)
-
-    def load_file(self, file_path, update_folder=True):
-        try:
-            file_ext = os.path.splitext(file_path)[1].lower()
-            file_size_bytes = os.path.getsize(file_path)
-
-            if file_size_bytes < 1024 * 1024:
-                size_str = f"{file_size_bytes / 1024:.2f} KB"
-            else:
-                size_str = f"{file_size_bytes / (1024 * 1024):.2f} MB"
-
-            if file_ext == '.mj':
-                img, width, height = self.decode_mj(file_path)
-                format_name = "MJ Image Format (.mj)"
-            else:
-                img = Image.open(file_path).convert('RGB')
-                width, height = img.size
-                format_name = f"Standard Image ({file_ext.upper()})"
-
-            self.loaded_pil_image = img
-            self.current_file_path = file_path
-            self.current_rotation = 0
-
-            data = img.tobytes("raw", "RGB")
-            qimg = QImage(data, width, height, width * 3, QImage.Format.Format_RGB888)
-            pixmap = QPixmap.fromImage(qimg)
-
-            self.pixmap_item.setPixmap(pixmap)
-            self.pixmap_item.setRotation(0)
-            
-            self.pixmap_item.setTransformOriginPoint(width / 2, height / 2)
-            self.scene.setSceneRect(0, 0, width, height)
-            self.view.resetTransform()
-            self.view.fitInView(self.pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
-
-            self.image_info = {
-                "File Name": os.path.basename(file_path),
-                "Format": format_name,
-                "Dimensions": f"{width} × {height} pixels",
-                "File Size": size_str,
-                "Location": file_path
-            }
-
-            if update_folder:
-                self.scan_folder(file_path)
-
-            counter_str = f" ({self.current_index + 1}/{len(self.folder_files)})" if self.folder_files else ""
-            self.lbl_status.setText(f"{os.path.basename(file_path)}{counter_str}")
-            self.btn_rotate.setEnabled(True)
-            self.btn_zoom_in.setEnabled(True)
-            self.btn_zoom_out.setEnabled(True)
-            self.btn_zoom_fit.setEnabled(True)
-
-        except Exception as e:
-            QMessageBox.critical(self, "Error Opening File", f"Could not open image:\n{str(e)}")
-
-    def show_details(self):
-        if not self.image_info:
-            QMessageBox.information(self, "File Details", "No image currently loaded.")
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and self.isFullScreen():
+            self.showNormal()
             return
+        super().keyPressEvent(event)
 
-        info_msg = (
-            f"<b>File Name:</b> {self.image_info['File Name']}<br><br>"
-            f"<b>Format:</b> {self.image_info['Format']}<br>"
-            f"<b>Resolution:</b> {self.image_info['Dimensions']}<br>"
-            f"<b>File Size:</b> {self.image_info['File Size']}<br><br>"
-            f"<b>Full Path:</b><br><small>{self.image_info['Location']}</small>"
-        )
+    # ------------------------------------------------------------ drag & drop
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
 
-        msg_box = QMessageBox(self)
-        msg_box.setWindowTitle("Image Details")
-        msg_box.setTextFormat(Qt.TextFormat.RichText)
-        msg_box.setText(info_msg)
-        msg_box.setIcon(QMessageBox.Icon.Information)
-        msg_box.exec()
+    def dropEvent(self, event):
+        paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        event.acceptProposedAction()
+        self.handle_drop(paths)
 
-    # ==============================================================================
-    # ABOUT & AUTO-UPDATE SYSTEM WITH CACHE-BYPASS
-    # ==============================================================================
-    def show_about_dialog(self):
-        dialog = QDialog(self)
-        dialog.setWindowTitle("About MJ Image Viewer")
-        dialog.setFixedSize(380, 240)
-        dialog.setStyleSheet("background-color: #2b2b3b; color: #eceff4;")
+    def handle_drop(self, paths):
+        if not paths:
+            return
+        path = paths[0]
+        if Path(path).is_dir():
+            self.open_folder(path)
+        elif Path(path).suffix.lower() in EXTENSIONS:
+            self.open_path(path)
+        else:
+            self.statusBar().showMessage('Unsupported file type.', 4000)
 
-        layout = QVBoxLayout(dialog)
-        
-        lbl_title = QLabel("<h2>MJ Image Viewer</h2>")
-        lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(lbl_title)
+    def closeEvent(self, event):
+        if self.dirty:
+            reply = QMessageBox.question(self, 'Unsaved Changes',
+                                         'You have unsaved changes. Do you want to quit without saving?',
+                                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            if reply == QMessageBox.StandardButton.No:
+                event.ignore()
+                return
+        self.slideshow.stop()
+        for thread in (self.worker, self.full_worker):
+            if thread is not None and thread.isRunning():
+                thread.wait(30000)
+        event.accept()
 
-        lbl_dev = QLabel(f"<b>Developer:</b> {DEVELOPER_NAME}<br><b>Current Version:</b> {CURRENT_VERSION}")
-        lbl_dev.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_dev.setStyleSheet("font-size: 13px;")
-        layout.addWidget(lbl_dev)
-
-        btn_update = QPushButton("🚀 Check for Updates")
-        btn_update.setStyleSheet("""
-            QPushButton {
-                background-color: #5e81ac; color: white;
-                font-weight: bold; padding: 8px; border-radius: 5px;
-            }
-            QPushButton:hover { background-color: #81a1c1; }
-        """)
-        btn_update.clicked.connect(self.check_for_updates)
-        layout.addWidget(btn_update)
-
-        dialog.exec()
-
-    def check_for_updates(self):
-        try:
-            cache_url = f"{GITHUB_REPO_URL}?t={int(time.time())}"
-            req = urllib.request.Request(cache_url, headers={'User-Agent': 'Mozilla/5.0', 'Cache-Control': 'no-cache'})
-            with urllib.request.urlopen(req) as response:
-                if response.status == 200:
-                    data = json.loads(response.read().decode())
-                    latest_version = data.get("tag_name", CURRENT_VERSION)
-
-                    if latest_version != CURRENT_VERSION:
-                        reply = QMessageBox.question(
-                            self,
-                            "Update Available!",
-                            f"New version <b>{latest_version}</b> is available!<br>Current version: {CURRENT_VERSION}<br><br>Do you want to update now?",
-                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-                        )
-                        if reply == QMessageBox.StandardButton.Yes:
-                            self.perform_auto_update()
-                    else:
-                        QMessageBox.information(self, "No Updates", f"You are using the latest version ({CURRENT_VERSION}).")
-        except Exception as e:
-            QMessageBox.warning(self, "Update Check", f"Could not check for updates:\n{str(e)}")
-
-    def perform_auto_update(self):
-        try:
-            script_path = os.path.realpath(__file__)
-            bypass_raw_url = f"{RAW_SCRIPT_URL}?t={int(time.time())}"
-            
-            req = urllib.request.Request(bypass_raw_url, headers={'User-Agent': 'Mozilla/5.0', 'Cache-Control': 'no-cache'})
-            with urllib.request.urlopen(req) as response:
-                if response.status == 200:
-                    new_code = response.read().decode('utf-8')
-                    
-                    with open(script_path, 'w', encoding='utf-8') as f:
-                        f.write(new_code)
-                    
-                    os.chmod(script_path, 0o755)
-
-                    QMessageBox.information(
-                        self, 
-                        "Update Success", 
-                        "MJ Image Viewer updated successfully!\nClick OK to restart the application now."
-                    )
-                    
-                    python = sys.executable
-                    os.execv(python, [python, script_path] + sys.argv[1:])
-
-        except Exception as e:
-            QMessageBox.critical(self, "Update Failed", f"Failed to perform auto update:\n{str(e)}")
 
 if __name__ == '__main__':
     app = QApplication(sys.argv)
-    file_to_open = sys.argv[1] if len(sys.argv) > 1 else None
-    window = MJApp(file_to_open)
+    app.setApplicationName('MJ Image Viewer')
+    app.setWindowIcon(app_icon())
+    initial = sys.argv[1] if len(sys.argv) > 1 else None
+    window = MJApp(initial)
     window.show()
     sys.exit(app.exec())
